@@ -1,0 +1,20 @@
+# OpenTofu working files: never committed
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+
+# A root's lock file is committed; a module's is not (CI makes one to validate it)
+modules/**/.terraform.lock.hcl
+
+# Local-only inputs: they identify the account, a person or a mailbox
+operator.auto.tfvars
+adopt.auto.tfvars.json
+.env
+
+# The foundation's first apply runs on local state (docs/runbooks/first-apply.md)
+*_override.tf
+*_override.tf.json
