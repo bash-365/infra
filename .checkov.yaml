@@ -1,0 +1,7 @@
+# checkov: the policy check constitution § 32.3 asks for. A finding the design
+# accepts is skipped inline, beside the resource, with its reason.
+framework:
+  - terraform
+compact: true
+quiet: true
+download-external-modules: false

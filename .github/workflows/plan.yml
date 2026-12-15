@@ -1,0 +1,114 @@
+# Plans azure/prod as the read-only plan identity and lists what it would
+# change: on every pull request, on main after a merge (what Apply would do),
+# and every Monday as a drift check. It never applies.
+#
+# It never prints a plan either. This repository is public, and so are its
+# logs; the summary is addresses, actions and attribute names, never a value
+# (scripts/plan-summary.sh, AGENTS.md).
+#
+# azure/foundation is not planned here: it holds the identities and the roles,
+# and the maintainer plans and applies it from a workstation (docs/adr/0001).
+# Until the foundation's first apply has made the plan identity and its
+# secrets are set, this skips (docs/runbooks/first-apply.md). Pull requests
+# from forks and from Dependabot get no secrets, and skip too.
+
+name: Plan
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 14 * * 1" # Mondays, 07:23 in Denver (MST)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # `secrets` cannot be read in a job-level `if:`, so this job says whether
+  # the plan identity is configured.
+  config:
+    name: Check Azure config
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+        run: |
+          if [ -n "$CLIENT_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::AZURE_PLAN_CLIENT_ID is not available to this run, so nothing is planned (docs/runbooks/first-apply.md)."
+          fi
+
+  plan:
+    name: Plan azure/prod
+    needs: config
+    if: needs.config.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version_file: .opentofu-version
+          tofu_wrapper: false
+
+      - name: Init
+        run: tofu -chdir=azure/prod init -input=false -lockfile=readonly -no-color
+
+      - name: Plan
+        id: plan
+        run: |
+          # The plan identity may only read the state, so no lock. The plan's
+          # text goes nowhere (see the header); errors still reach the log.
+          set +e
+          tofu -chdir=azure/prod plan -lock=false -detailed-exitcode -out=tfplan -no-color > /dev/null
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then
+            echo "::error::tofu plan failed; its errors are above."
+            exit 1
+          fi
+          if [ "$code" -eq 2 ]; then echo "changes=true"; else echo "changes=false"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Summarize
+        run: |
+          {
+            echo "## azure/prod"
+            echo
+            scripts/plan-summary.sh azure/prod tfplan
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail on drift
+        if: github.event_name == 'schedule' && steps.plan.outputs.changes == 'true'
+        run: |
+          echo "::error::azure/prod differs from main: a change made outside OpenTofu, or a merge never applied. The run summary lists what."
+          exit 1
+
+      - name: Point at Apply
+        if: github.event_name == 'push' && steps.plan.outputs.changes == 'true'
+        run: echo "::notice::main has changes to apply. Run the Apply workflow; it plans again and waits for approval of the production environment."
