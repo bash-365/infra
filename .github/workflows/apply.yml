@@ -1,0 +1,139 @@
+# Applies azure/prod from main, after the maintainer approves. Started by hand:
+# CI plans, and an apply is a human-gated workflow the maintainer runs
+# (constitution § 32.3).
+#
+#   plan    the plan identity plans main and lists what would change.
+#   apply   waits in the `production` environment until the maintainer
+#           approves; only a job there can sign in as the apply identity. It
+#           plans again and applies only if that plan lists exactly what the
+#           reviewed one did.
+#
+# Like Plan, it prints no plan, only scripts/plan-summary.sh's list (AGENTS.md).
+# azure/foundation is never applied here (docs/adr/0001).
+
+name: Apply
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apply-azure-prod
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  ARM_USE_OIDC: "true"
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+jobs:
+  plan:
+    name: Plan azure/prod for review
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      digest: ${{ steps.summary.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version_file: .opentofu-version
+          tofu_wrapper: false
+
+      - name: Init
+        run: tofu -chdir=azure/prod init -input=false -lockfile=readonly -no-color
+
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          tofu -chdir=azure/prod plan -lock=false -detailed-exitcode -out=tfplan -no-color > /dev/null
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then
+            echo "::error::tofu plan failed; its errors are above."
+            exit 1
+          fi
+          if [ "$code" -eq 2 ]; then echo "changes=true"; else echo "changes=false"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Summarize for review
+        id: summary
+        run: |
+          scripts/plan-summary.sh azure/prod tfplan > "$RUNNER_TEMP/summary.md"
+          {
+            echo "## azure/prod: for review"
+            echo
+            cat "$RUNNER_TEMP/summary.md"
+            echo
+            if [ "${{ steps.plan.outputs.changes }}" = "true" ]; then
+              echo "Approving the **production** environment applies exactly this list. For the values, plan locally (docs/runbooks/first-apply.md)."
+            else
+              echo "Nothing to apply."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/summary.md" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    name: Apply azure/prod
+    needs: plan
+    if: needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # An environment secret: only a job in `production` can read it.
+      ARM_CLIENT_ID: ${{ secrets.AZURE_APPLY_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version_file: .opentofu-version
+          tofu_wrapper: false
+
+      - name: Init
+        run: tofu -chdir=azure/prod init -input=false -lockfile=readonly -no-color
+
+      - name: Plan again, holding the lock
+        run: tofu -chdir=azure/prod plan -out=tfplan -no-color > /dev/null
+
+      - name: Check it is the plan that was approved
+        env:
+          REVIEWED: ${{ needs.plan.outputs.digest }}
+        run: |
+          scripts/plan-summary.sh azure/prod tfplan > "$RUNNER_TEMP/summary.md"
+          actual="$(sha256sum "$RUNNER_TEMP/summary.md" | cut -d' ' -f1)"
+          if [ "$actual" != "$REVIEWED" ]; then
+            {
+              echo "## azure/prod changed after review"
+              echo
+              cat "$RUNNER_TEMP/summary.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::This plan differs from the one approved, so nothing was applied. Run Apply again to review the new one."
+            exit 1
+          fi
+
+      # Applying a saved plan prints progress, resource IDs and the outputs,
+      # never attribute values.
+      - name: Apply
+        run: tofu -chdir=azure/prod apply -input=false -no-color tfplan

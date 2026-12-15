@@ -1,0 +1,88 @@
+# The checks every change passes (constitution § 32.3): fmt, validate, the
+# offline tests, tflint and checkov. No Azure credential: the tests mock the
+# providers.
+
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tofu:
+    name: fmt, validate, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version_file: .opentofu-version
+          tofu_wrapper: false
+
+      - name: Format
+        run: tofu fmt -check -recursive -diff
+
+      - name: Validate and test every root and module
+        run: |
+          set -euo pipefail
+          for dir in azure/foundation azure/prod modules/*/azure; do
+            echo "::group::$dir"
+            # A root's lock file is committed and must already be right; a
+            # module has none.
+            lockfile=()
+            if [ -f "$dir/.terraform.lock.hcl" ]; then lockfile=(-lockfile=readonly); fi
+            tofu -chdir="$dir" init -backend=false -input=false -no-color "${lockfile[@]}"
+            tofu -chdir="$dir" validate -no-color
+            if [ -d "$dir/tests" ]; then tofu -chdir="$dir" test -no-color; fi
+            echo "::endgroup::"
+          done
+
+  tflint:
+    name: tflint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+
+      - name: Install the rulesets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+
+      - name: Lint
+        run: tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+  checkov:
+    name: checkov
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install checkov
+        run: |
+          python3 -m venv "$RUNNER_TEMP/checkov"
+          "$RUNNER_TEMP/checkov/bin/pip" install --quiet 'checkov==3.4.15'
+
+      - name: Scan
+        run: '"$RUNNER_TEMP/checkov/bin/checkov" --directory . --config-file .checkov.yaml'

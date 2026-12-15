@@ -1,0 +1,25 @@
+# Provider versions are constrained (~>) and locked; Dependabot proposes the
+# bumps, at most one pull request a week for each ecosystem. Checks validates
+# and tests them; Plan skips them, because a Dependabot run gets no Actions
+# secrets, so plan a provider bump locally before merging it. Actions are
+# pinned by commit SHA, and their updates come the same way.
+
+version: 2
+updates:
+  - package-ecosystem: opentofu
+    directories:
+      - /azure/foundation
+      - /azure/prod
+    schedule:
+      interval: weekly
+    groups:
+      providers:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
