@@ -1,0 +1,14 @@
+# Copy to operator.auto.tfvars (gitignored) and fill in. OpenTofu reads it on
+# every plan and apply in this directory.
+
+# az account show --query id -o tsv
+subscription_id = "00000000-0000-0000-0000-000000000000"
+
+# Your Entra object ID: az ad signed-in-user show --query id -o tsv
+operator_object_ids = ["00000000-0000-0000-0000-000000000000"]
+
+# The monthly amount, in the subscription's billing currency, and who is told.
+budget = {
+  amount         = 0
+  contact_emails = ["you@example.com"]
+}
